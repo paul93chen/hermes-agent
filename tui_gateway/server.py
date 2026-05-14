@@ -5301,12 +5301,18 @@ def _(rid, params: dict) -> dict:
                 unified_search,
             )
 
+            source = str(params.get("source") or "all")
+            try:
+                limit = int(params.get("limit") or 20)
+            except (TypeError, ValueError):
+                limit = 20
+
             raw = (
                 unified_search(
                     query,
                     create_source_router(GitHubAuth()),
-                    source_filter="all",
-                    limit=20,
+                    source_filter=source,
+                    limit=limit,
                 )
                 or []
             )

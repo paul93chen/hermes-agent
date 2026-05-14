@@ -1031,6 +1031,12 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
                 return [node, str(p / "dist" / "entry.js")], p
 
     npm = _node_bin("npm")
+    if not tui_dev and (tui_dir / "dist" / "entry.js").exists():
+        has_runtime_deps = (tui_dir / "node_modules" / "@hermes" / "ink" / "package.json").is_file()
+        if has_runtime_deps and not os.access(tui_dir / "node_modules", os.W_OK):
+            node = _node_bin("node")
+            return [node, str(tui_dir / "dist" / "entry.js")], tui_dir
+
     if _tui_need_npm_install(tui_dir):
         if not os.environ.get("HERMES_QUIET"):
             print("Installing TUI dependencies…")

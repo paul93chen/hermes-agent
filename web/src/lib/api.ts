@@ -7,10 +7,28 @@ import type { DashboardTheme } from "@/themes/types";
 declare global {
   interface Window {
     __HERMES_SESSION_TOKEN__?: string;
+    __HERMES_BASE_PATH__?: string;
   }
 }
 let _sessionToken: string | null = null;
 const SESSION_HEADER = "X-Hermes-Session-Token";
+
+class ApiError extends Error {
+  status: number;
+  body: string;
+
+  constructor(status: number, body: string) {
+    super(`${status}: ${body}`);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export function apiUrl(url: string): string {
+  const base = window.__HERMES_BASE_PATH__ || "";
+  if (!base || !url.startsWith("/")) return `${BASE}${url}`;
+  return `${BASE}${base}${url}`;
+}
 
 function setSessionHeader(headers: Headers, token: string): void {
   if (!headers.has(SESSION_HEADER)) {
@@ -25,10 +43,10 @@ export async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> 
   if (token) {
     setSessionHeader(headers, token);
   }
-  const res = await fetch(`${BASE}${url}`, { ...init, headers });
+  const res = await fetch(apiUrl(url), { ...init, headers });
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
-    throw new Error(`${res.status}: ${text}`);
+    throw new ApiError(res.status, text);
   }
   return res.json();
 }
@@ -41,6 +59,52 @@ async function getSessionToken(): Promise<string> {
     return _sessionToken;
   }
   throw new Error("Session token not available — page must be served by the Hermes dashboard server");
+}
+
+function isRecoverableDashboardStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 502 || status === 503 || status === 504;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function refreshSessionTokenFromPage(): Promise<string> {
+  const href = window.location.href;
+  let lastError: unknown;
+  for (const waitMs of [0, 750, 1500]) {
+    if (waitMs) await delay(waitMs);
+    try {
+      const response = await fetch(href, { cache: "no-store" });
+      if (!response.ok) {
+        lastError = new Error(`${response.status}: ${response.statusText}`);
+        continue;
+      }
+      const html = await response.text();
+      const match = html.match(/window\.__HERMES_SESSION_TOKEN__="([^"]+)"/);
+      if (match?.[1]) {
+        _sessionToken = match[1];
+        window.__HERMES_SESSION_TOKEN__ = match[1];
+        return match[1];
+      }
+      lastError = new Error("Session token was not present in refreshed dashboard HTML");
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Could not refresh dashboard session token");
+}
+
+async function withSessionRefresh<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof ApiError && isRecoverableDashboardStatus(error.status)) {
+      await refreshSessionTokenFromPage();
+      return operation();
+    }
+    throw error;
+  }
 }
 
 export const api = {
@@ -131,6 +195,42 @@ export const api = {
       body: JSON.stringify({ name, enabled }),
     }),
   getToolsets: () => fetchJSON<ToolsetInfo[]>("/api/tools/toolsets"),
+
+  // Dashboard-managed files
+  uploadFile: async (file: File) => {
+    return withSessionRefresh(async () => {
+      const token = await getSessionToken();
+      return fetchJSON<UploadedFileInfo>("/api/files/upload", {
+        method: "POST",
+        headers: {
+          [SESSION_HEADER]: token,
+          "Content-Type": file.type || "application/octet-stream",
+          "X-Hermes-Filename": encodeURIComponent(file.name),
+        },
+        body: file,
+      });
+    });
+  },
+  getResultFiles: () => withSessionRefresh(() => fetchJSON<ResultFilesResponse>("/api/files/results")),
+  listFiles: (area: DashboardFileArea) =>
+    withSessionRefresh(() => fetchJSON<DashboardFilesResponse>(`/api/files/list?area=${encodeURIComponent(area)}`)),
+  downloadResultFile: async (name: string) => {
+    return api.downloadFile("results", name);
+  },
+  downloadFile: async (area: DashboardFileArea, name: string) => {
+    return withSessionRefresh(async () => {
+      const token = await getSessionToken();
+      const qs = new URLSearchParams({ area, name });
+      const res = await fetch(apiUrl(`/api/files/download?${qs.toString()}`), {
+        headers: { [SESSION_HEADER]: token },
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => res.statusText);
+        throw new ApiError(res.status, text);
+      }
+      return res.blob();
+    });
+  },
 
   // Session search (FTS5)
   searchSessions: (q: string) =>
@@ -398,6 +498,31 @@ export interface ToolsetInfo {
   enabled: boolean;
   configured: boolean;
   tools: string[];
+}
+
+export interface DashboardFileInfo {
+  modified_at: number;
+  name: string;
+  path: string;
+  size: number;
+}
+
+export type DashboardFileArea = "uploads" | "results";
+
+export interface UploadedFileInfo extends DashboardFileInfo {
+  area: "uploads";
+  ok: boolean;
+  prompt: string;
+}
+
+export interface ResultFilesResponse {
+  area: "results";
+  files: DashboardFileInfo[];
+}
+
+export interface DashboardFilesResponse {
+  area: DashboardFileArea;
+  files: DashboardFileInfo[];
 }
 
 export interface SessionSearchResult {

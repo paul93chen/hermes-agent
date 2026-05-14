@@ -24,14 +24,15 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Button, Typography } from "@nous-research/ui";
 import { cn } from "@/lib/utils";
-import { Copy, PanelRight, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Copy, Download, Eye, Files, PanelRight, RefreshCw, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { createPortal } from "react-dom";
 import { useSearchParams } from "react-router-dom";
 
 import { ChatSidebar } from "@/components/ChatSidebar";
 import { usePageHeader } from "@/contexts/usePageHeader";
 import { useI18n } from "@/i18n";
+import { api, apiUrl, type DashboardFileArea, type DashboardFileInfo } from "@/lib/api";
 import { PluginSlot } from "@/plugins";
 
 function buildWsUrl(
@@ -42,7 +43,7 @@ function buildWsUrl(
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const qs = new URLSearchParams({ token, channel });
   if (resume) qs.set("resume", resume);
-  return `${proto}//${window.location.host}/api/pty?${qs.toString()}`;
+  return `${proto}//${window.location.host}${apiUrl(`/api/pty?${qs.toString()}`)}`;
 }
 
 // Channel id ties this chat tab's PTY child (publisher) to its sidebar
@@ -67,6 +68,33 @@ const TERMINAL_THEME = {
   cursorAccent: "#0d2626",
   selectionBackground: "#f0e6d244",
 };
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function formatFileTime(epochSeconds: number): string {
+  return new Date(epochSeconds * 1000).toLocaleString(undefined, {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function previewMimeForName(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+  return "text/plain;charset=utf-8";
+}
 
 /**
  * CSS width for xterm font tiers.
@@ -103,6 +131,7 @@ function terminalLineHeightForWidth(layoutWidthPx: number): number {
 
 export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -119,6 +148,13 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       : null,
   );
   const [copyState, setCopyState] = useState<"idle" | "copied">("idle");
+  const [fileActionState, setFileActionState] = useState<"idle" | "uploading" | "downloading">("idle");
+  const [fileActionMessage, setFileActionMessage] = useState<string | null>(null);
+  const [filePanelOpen, setFilePanelOpen] = useState(false);
+  const [uploadedFiles, setUploadedFiles] = useState<DashboardFileInfo[]>([]);
+  const [resultFiles, setResultFiles] = useState<DashboardFileInfo[]>([]);
+  const [selectedResultName, setSelectedResultName] = useState("");
+  const [fileListsLoaded, setFileListsLoaded] = useState(false);
   const copyResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Raw state for the mobile side-sheet + a derived value that force-
   // closes whenever the chat tab isn't active.  The *derived* value is
@@ -229,6 +265,139 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     if (copyResetRef.current) clearTimeout(copyResetRef.current);
     copyResetRef.current = setTimeout(() => setCopyState("idle"), 1500);
     termRef.current?.focus();
+  };
+
+  const pasteIntoTerminal = useCallback((text: string) => {
+    const term = termRef.current;
+    if (!term) return;
+    term.paste(text);
+    term.focus();
+  }, []);
+
+  const handleUploadClick = () => {
+    fileInputRef.current?.click();
+  };
+
+  const refreshFileLists = async ({ silent = false }: { silent?: boolean } = {}) => {
+    if (!silent) {
+      setFileActionState("downloading");
+      setFileActionMessage(null);
+    }
+    try {
+      const [uploads, results] = await Promise.all([
+        api.listFiles("uploads"),
+        api.listFiles("results"),
+      ]);
+      setUploadedFiles(uploads.files);
+      setResultFiles(results.files);
+      setFileListsLoaded(true);
+      setSelectedResultName((current) => {
+        if (current && results.files.some((file) => file.name === current)) return current;
+        return results.files[0]?.name || "";
+      });
+      if (!silent) {
+        setFileActionMessage(`files refreshed: ${uploads.files.length} upload(s), ${results.files.length} result(s)`);
+      }
+      return results.files;
+    } catch (error) {
+      if (!silent) {
+        setFileActionMessage(`refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      throw error;
+    } finally {
+      if (!silent) setFileActionState("idle");
+    }
+  };
+
+  const openFilePanel = () => {
+    setFilePanelOpen((open) => !open);
+    if (!fileListsLoaded) void refreshFileLists({ silent: true });
+  };
+
+  const downloadDashboardFile = async (area: DashboardFileArea, file: DashboardFileInfo) => {
+    setFileActionState("downloading");
+    setFileActionMessage(null);
+    try {
+      const blob = await api.downloadFile(area, file.name);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = file.name.split("/").pop() || file.name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setFileActionMessage(`downloaded ${file.name}`);
+    } catch (error) {
+      setFileActionMessage(`download failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setFileActionState("idle");
+    }
+  };
+
+  const previewDashboardFile = async (area: DashboardFileArea, file: DashboardFileInfo) => {
+    const previewWindow = window.open("about:blank", "_blank");
+    if (!previewWindow) {
+      setFileActionMessage("preview blocked by browser popup settings");
+      return;
+    }
+    previewWindow.document.title = file.name;
+    previewWindow.document.body.textContent = `Loading preview for ${file.name}...`;
+    setFileActionState("downloading");
+    setFileActionMessage(null);
+    try {
+      const blob = await api.downloadFile(area, file.name);
+      const typedBlob = new Blob([blob], { type: previewMimeForName(file.name) });
+      const url = URL.createObjectURL(typedBlob);
+      previewWindow.location.href = url;
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      setFileActionMessage(`previewing ${file.name}`);
+    } catch (error) {
+      previewWindow.document.body.textContent = `Preview failed: ${error instanceof Error ? error.message : String(error)}`;
+      setFileActionMessage(`preview failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setFileActionState("idle");
+    }
+  };
+
+  const handleUploadChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setFileActionState("uploading");
+    setFileActionMessage(null);
+    try {
+      const uploaded = await api.uploadFile(file);
+      pasteIntoTerminal(
+        `請分析這個已上傳檔案：${uploaded.path}\n` +
+        `完成後請把可下載結果寫到 /opt/data/results/${uploaded.name}.md`
+      );
+      setFileActionMessage(`uploaded ${uploaded.name}`);
+      void refreshFileLists({ silent: true });
+    } catch (error) {
+      setFileActionMessage(`upload failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setFileActionState("idle");
+    }
+  };
+
+  const handleDownloadLatestResult = async () => {
+    setFileActionState("downloading");
+    setFileActionMessage(null);
+    try {
+      const files = fileListsLoaded ? resultFiles : await refreshFileLists({ silent: true });
+      const selected = files.find((file) => file.name === selectedResultName) || files[0];
+      if (!selected) {
+        setFileActionMessage("no result files in /opt/data/results yet");
+        pasteIntoTerminal("請把目前的最終結果寫到 /opt/data/results/result.md，方便我用 Download result 下載。");
+        return;
+      }
+      await downloadDashboardFile("results", selected);
+    } catch (error) {
+      setFileActionMessage(`download failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setFileActionState("idle");
+    }
   };
 
   useEffect(() => {
@@ -782,6 +951,231 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
             ref={hostRef}
             className="hermes-chat-xterm-host min-h-0 min-w-0 flex-1"
           />
+
+          <div
+            className={cn(
+              "absolute left-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center gap-1.5",
+              "sm:left-3 sm:top-3 lg:left-4 lg:top-4",
+            )}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              className="hidden"
+              onChange={handleUploadChange}
+            />
+            <Button
+              ghost
+              onClick={handleUploadClick}
+              disabled={fileActionState !== "idle"}
+              title="Upload a file into Hermes for analysis"
+              aria-label="Upload file"
+              className={cn(
+                "rounded border border-current/30 bg-black/20 px-2 py-1 text-[0.65rem] normal-case tracking-normal backdrop-blur-sm",
+                "opacity-70 transition-opacity duration-150 hover:border-current/60 hover:opacity-100 sm:px-2.5 sm:py-1.5 sm:text-xs",
+              )}
+              style={{ color: TERMINAL_THEME.foreground }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Upload className="h-3 w-3 shrink-0" />
+                <span className="hidden min-[420px]:inline tracking-wide">
+                  {fileActionState === "uploading" ? "uploading" : "upload"}
+                </span>
+              </span>
+            </Button>
+            <Button
+              ghost
+              onClick={openFilePanel}
+              disabled={fileActionState !== "idle"}
+              title="Show uploaded and result files"
+              aria-label="Show files"
+              className={cn(
+                "rounded border border-current/30 bg-black/20 px-2 py-1 text-[0.65rem] normal-case tracking-normal backdrop-blur-sm",
+                "opacity-70 transition-opacity duration-150 hover:border-current/60 hover:opacity-100 sm:px-2.5 sm:py-1.5 sm:text-xs",
+              )}
+              style={{ color: TERMINAL_THEME.foreground }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Files className="h-3 w-3 shrink-0" />
+                <span className="hidden min-[470px]:inline tracking-wide">files</span>
+              </span>
+            </Button>
+            <select
+              aria-label="Result file to download"
+              value={selectedResultName}
+              onFocus={() => {
+                if (!fileListsLoaded) void refreshFileLists({ silent: true });
+              }}
+              onChange={(event) => setSelectedResultName(event.target.value)}
+              disabled={fileActionState !== "idle"}
+              className={cn(
+                "hidden h-[1.7rem] max-w-[15rem] rounded border border-current/30 bg-black/20 px-2 text-[0.65rem] normal-case tracking-normal outline-none backdrop-blur-sm md:block",
+                "opacity-80 focus:border-current/60 disabled:opacity-40",
+              )}
+              style={{ color: TERMINAL_THEME.foreground }}
+              title={selectedResultName || "Select a result file"}
+            >
+              {resultFiles.length === 0 ? (
+                <option value="">select result</option>
+              ) : (
+                resultFiles.map((file) => (
+                  <option key={file.name} value={file.name}>
+                    {file.name} ({formatFileSize(file.size)})
+                  </option>
+                ))
+              )}
+            </select>
+            <Button
+              ghost
+              onClick={() => void refreshFileLists()}
+              disabled={fileActionState !== "idle"}
+              title="Refresh file lists"
+              aria-label="Refresh file lists"
+              className={cn(
+                "hidden rounded border border-current/30 bg-black/20 px-2 py-1 text-[0.65rem] normal-case tracking-normal backdrop-blur-sm md:inline-flex",
+                "opacity-70 transition-opacity duration-150 hover:border-current/60 hover:opacity-100 sm:px-2.5 sm:py-1.5 sm:text-xs",
+              )}
+              style={{ color: TERMINAL_THEME.foreground }}
+            >
+              <RefreshCw className="h-3 w-3 shrink-0" />
+            </Button>
+            <Button
+              ghost
+              onClick={handleDownloadLatestResult}
+              disabled={fileActionState !== "idle"}
+              title="Download the selected result file"
+              aria-label="Download selected result"
+              className={cn(
+                "rounded border border-current/30 bg-black/20 px-2 py-1 text-[0.65rem] normal-case tracking-normal backdrop-blur-sm",
+                "opacity-70 transition-opacity duration-150 hover:border-current/60 hover:opacity-100 sm:px-2.5 sm:py-1.5 sm:text-xs",
+              )}
+              style={{ color: TERMINAL_THEME.foreground }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Download className="h-3 w-3 shrink-0" />
+                <span className="hidden min-[520px]:inline tracking-wide">
+                  {fileActionState === "downloading" ? "downloading" : "download selected"}
+                </span>
+              </span>
+            </Button>
+            {fileActionMessage && (
+              <span
+                className="hidden max-w-[18rem] truncate rounded border border-current/20 bg-black/20 px-2 py-1 text-[0.65rem] tracking-normal opacity-80 backdrop-blur-sm md:inline"
+                style={{ color: TERMINAL_THEME.foreground }}
+                title={fileActionMessage}
+              >
+                {fileActionMessage}
+              </span>
+            )}
+          </div>
+
+          {filePanelOpen && (
+            <div
+              className={cn(
+                "absolute left-2 right-2 top-12 z-20 max-h-[min(28rem,calc(100%-4rem))] overflow-hidden rounded border border-current/25 bg-[#102f2f]/95 shadow-2xl backdrop-blur-md",
+                "sm:left-3 sm:right-auto sm:top-14 sm:w-[34rem] lg:left-4 lg:top-16",
+              )}
+              style={{ color: TERMINAL_THEME.foreground }}
+            >
+              <div className="flex items-center justify-between border-b border-current/15 px-3 py-2">
+                <Typography variant="sm" className="normal-case tracking-normal">
+                  Files
+                </Typography>
+                <div className="flex items-center gap-1">
+                  <Button
+                    ghost
+                    onClick={() => void refreshFileLists()}
+                    disabled={fileActionState !== "idle"}
+                    aria-label="Refresh file lists"
+                    className="rounded px-2 py-1 text-[0.65rem] normal-case tracking-normal opacity-80 hover:opacity-100"
+                    style={{ color: TERMINAL_THEME.foreground }}
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                  </Button>
+                  <Button
+                    ghost
+                    onClick={() => setFilePanelOpen(false)}
+                    aria-label="Close files panel"
+                    className="rounded px-2 py-1 text-[0.65rem] normal-case tracking-normal opacity-80 hover:opacity-100"
+                    style={{ color: TERMINAL_THEME.foreground }}
+                  >
+                    <X className="h-3 w-3" />
+                  </Button>
+                </div>
+              </div>
+              <div className="grid max-h-[23rem] gap-3 overflow-auto p-3 md:grid-cols-2">
+                {([
+                  ["uploads", uploadedFiles, "Uploaded files"],
+                  ["results", resultFiles, "Downloadable results"],
+                ] as const).map(([area, files, label]) => (
+                  <section key={area} className="min-w-0">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <Typography variant="sm" className="normal-case tracking-normal opacity-80">
+                        {label}
+                      </Typography>
+                      <span className="text-[0.65rem] opacity-60">{files.length}</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {files.length === 0 ? (
+                        <div className="rounded border border-current/10 px-2 py-3 text-[0.7rem] opacity-60">
+                          No files
+                        </div>
+                      ) : (
+                        files.map((file) => (
+                          <div
+                            key={`${area}:${file.name}`}
+                            className={cn(
+                              "rounded border border-current/10 bg-black/10 px-2 py-2",
+                              selectedResultName === file.name && area === "results" ? "border-current/35" : "",
+                            )}
+                          >
+                            <button
+                              type="button"
+                              className="block w-full truncate text-left text-[0.72rem] normal-case tracking-normal hover:underline"
+                              onClick={() => {
+                                if (area === "results") setSelectedResultName(file.name);
+                              }}
+                              title={file.name}
+                            >
+                              {file.name}
+                            </button>
+                            <div className="mt-1 flex items-center justify-between gap-2 text-[0.62rem] opacity-60">
+                              <span>{formatFileSize(file.size)}</span>
+                              <span>{formatFileTime(file.modified_at)}</span>
+                            </div>
+                            <div className="mt-2 flex flex-wrap gap-1">
+                              <Button
+                                ghost
+                                onClick={() => void previewDashboardFile(area, file)}
+                                disabled={fileActionState !== "idle"}
+                                className="rounded border border-current/20 px-2 py-1 text-[0.62rem] normal-case tracking-normal opacity-80 hover:opacity-100"
+                                style={{ color: TERMINAL_THEME.foreground }}
+                              >
+                                <span className="inline-flex items-center gap-1">
+                                  <Eye className="h-3 w-3" /> preview
+                                </span>
+                              </Button>
+                              <Button
+                                ghost
+                                onClick={() => void downloadDashboardFile(area, file)}
+                                disabled={fileActionState !== "idle"}
+                                className="rounded border border-current/20 px-2 py-1 text-[0.62rem] normal-case tracking-normal opacity-80 hover:opacity-100"
+                                style={{ color: TERMINAL_THEME.foreground }}
+                              >
+                                <span className="inline-flex items-center gap-1">
+                                  <Download className="h-3 w-3" /> download
+                                </span>
+                              </Button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </section>
+                ))}
+              </div>
+            </div>
+          )}
 
           <Button
             ghost

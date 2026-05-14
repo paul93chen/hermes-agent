@@ -12,7 +12,7 @@ import { ThemeProvider } from "./themes";
 exposePluginSDK();
 
 createRoot(document.getElementById("root")!).render(
-  <BrowserRouter>
+  <BrowserRouter basename={window.__HERMES_BASE_PATH__ || undefined}>
     <I18nProvider>
       <ThemeProvider>
         <SystemActionsProvider>
@@ -22,3 +22,9 @@ createRoot(document.getElementById("root")!).render(
     </I18nProvider>
   </BrowserRouter>,
 );
+
+declare global {
+  interface Window {
+    __HERMES_BASE_PATH__?: string;
+  }
+}

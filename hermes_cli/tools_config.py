@@ -2377,13 +2377,38 @@ def _print_tools_list(enabled_toolsets: set, mcp_servers: dict, platform: str = 
         if _toolset_allowed_for_platform(k, platform)
     ]
     builtin_keys = {ts_key for ts_key, _, _ in CONFIGURABLE_TOOLSETS}
+    runtime_available = {}
+    runtime_tool_counts = {}
+    try:
+        from model_tools import check_toolset_requirements
+        runtime_available = check_toolset_requirements()
+        from model_tools import get_tool_definitions
+        from toolsets import resolve_toolset
+        for ts_key, _, _ in effective:
+            resolved = set(resolve_toolset(ts_key))
+            available = {
+                tool_def.get("function", {}).get("name")
+                for tool_def in get_tool_definitions([ts_key], quiet_mode=True)
+            }
+            runtime_tool_counts[ts_key] = (len(available & resolved), len(resolved))
+    except Exception as exc:
+        logger.debug("Could not evaluate runtime tool readiness: %s", exc)
 
     print(f"Built-in toolsets ({platform}):")
     for ts_key, label, _ in effective:
         if ts_key not in builtin_keys:
             continue
-        status = (color("✓ enabled", Colors.GREEN) if ts_key in enabled_toolsets
-                  else color("✗ disabled", Colors.RED))
+        configured = ts_key in enabled_toolsets
+        available = runtime_available.get(ts_key, True)
+        available_count, total_count = runtime_tool_counts.get(ts_key, (0, 0))
+        if configured and total_count and 0 < available_count < total_count:
+            status = color(f"⚠ enabled (partial {available_count}/{total_count})", Colors.YELLOW)
+        elif configured and not available:
+            status = color("⚠ enabled (unavailable)", Colors.YELLOW)
+        elif configured:
+            status = color("✓ enabled", Colors.GREEN)
+        else:
+            status = color("✗ disabled", Colors.RED)
         print(f"  {status}  {ts_key}  {color(label, Colors.DIM)}")
 
     # Plugin toolsets
@@ -2392,8 +2417,17 @@ def _print_tools_list(enabled_toolsets: set, mcp_servers: dict, platform: str = 
         print()
         print(f"Plugin toolsets ({platform}):")
         for ts_key, label in plugin_entries:
-            status = (color("✓ enabled", Colors.GREEN) if ts_key in enabled_toolsets
-                      else color("✗ disabled", Colors.RED))
+            configured = ts_key in enabled_toolsets
+            available = runtime_available.get(ts_key, True)
+            available_count, total_count = runtime_tool_counts.get(ts_key, (0, 0))
+            if configured and total_count and 0 < available_count < total_count:
+                status = color(f"⚠ enabled (partial {available_count}/{total_count})", Colors.YELLOW)
+            elif configured and not available:
+                status = color("⚠ enabled (unavailable)", Colors.YELLOW)
+            elif configured:
+                status = color("✓ enabled", Colors.GREEN)
+            else:
+                status = color("✗ disabled", Colors.RED)
             print(f"  {status}  {ts_key}  {color(label, Colors.DIM)}")
 
     if mcp_servers:

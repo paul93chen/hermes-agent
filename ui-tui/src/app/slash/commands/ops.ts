@@ -482,19 +482,50 @@ export const opsCommands: SlashCommand[] = [
 
       if (sub === 'search') {
         if (!query) {
-          return sys('usage: /skills search <query>')
+          return sys('usage: /skills search <query> [--source <source>] [--limit N]')
         }
 
-        rpc<SkillsSearchResponse>('skills.manage', { action: 'search', query })
+        const tokens = query.split(/\s+/).filter(Boolean)
+        const queryParts: string[] = []
+        let source = 'all'
+        let limit = 20
+
+        for (let i = 0; i < tokens.length; i += 1) {
+          const token = tokens[i]
+          if (token === '--source' && tokens[i + 1]) {
+            source = tokens[i + 1]
+            i += 1
+          } else if (token === '--limit' && tokens[i + 1]) {
+            const parsed = Number.parseInt(tokens[i + 1], 10)
+            if (Number.isFinite(parsed) && parsed > 0) {
+              limit = parsed
+            }
+            i += 1
+          } else {
+            queryParts.push(token)
+          }
+        }
+
+        const searchQuery = queryParts.join(' ')
+        if (!searchQuery) {
+          return sys('usage: /skills search <query> [--source <source>] [--limit N]')
+        }
+
+        rpc<SkillsSearchResponse>('skills.manage', {
+          action: 'search',
+          query: searchQuery,
+          source,
+          limit
+        })
           .then(
             ctx.guarded<SkillsSearchResponse>(r => {
               const results = r.results ?? []
 
               if (!results.length) {
-                return sys(`no results for: ${query}`)
+                return sys(`no results for: ${searchQuery}`)
               }
 
-              panel(`Search: ${query}`, [{ rows: results.map(s => [s.name, s.description ?? '']) }])
+              panel(`Search: ${searchQuery}`, [{ rows: results.map(s => [s.name, s.description ?? '']) }])
             })
           )
           .catch(ctx.guardedErr)

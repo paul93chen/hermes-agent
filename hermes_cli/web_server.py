@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import secrets
+import re
 import subprocess
 import sys
 import threading
@@ -81,6 +82,8 @@ _DASHBOARD_EMBEDDED_CHAT_ENABLED = False
 _reveal_timestamps: List[float] = []
 _REVEAL_MAX_PER_WINDOW = 5
 _REVEAL_WINDOW_SECONDS = 30
+_MAX_UPLOAD_BYTES = int(os.environ.get("HERMES_DASHBOARD_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+_DASHBOARD_FILE_AREAS = {"uploads", "results"}
 
 # CORS: restrict to localhost origins only.  The web UI is intended to run
 # locally; binding to 0.0.0.0 with allow_origins=["*"] would let any website
@@ -127,6 +130,60 @@ def _has_valid_session_token(request: Request) -> bool:
     auth = request.headers.get("authorization", "")
     expected = f"Bearer {_SESSION_TOKEN}"
     return hmac.compare_digest(auth.encode(), expected.encode())
+
+
+def _dashboard_files_root(area: str) -> Path:
+    if area not in _DASHBOARD_FILE_AREAS:
+        raise HTTPException(status_code=400, detail="Invalid file area")
+    root = Path(get_hermes_home()).expanduser().resolve() / area
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _safe_dashboard_filename(filename: str) -> str:
+    name = Path(filename or "upload.bin").name.strip().strip(".")
+    name = re.sub(r"[^A-Za-z0-9._ -]+", "_", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name[:180] or "upload.bin"
+
+
+def _unique_child_path(root: Path, filename: str) -> Path:
+    safe = _safe_dashboard_filename(filename)
+    candidate = (root / safe).resolve()
+    if root not in candidate.parents and candidate != root:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    for idx in range(1, 1000):
+        numbered = (root / f"{stem}-{idx}{suffix}").resolve()
+        if not numbered.exists():
+            return numbered
+    raise HTTPException(status_code=409, detail="Too many duplicate filenames")
+
+
+def _resolve_area_child(area: str, name: str) -> Path:
+    root = _dashboard_files_root(area)
+    rel = Path(name or "")
+    if rel.is_absolute() or ".." in rel.parts:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    target = (root / rel).resolve()
+    if root not in target.parents and target != root:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return target
+
+
+def _file_info(path: Path, root: Path) -> Dict[str, Any]:
+    stat = path.stat()
+    return {
+        "name": path.relative_to(root).as_posix(),
+        "path": str(path),
+        "size": stat.st_size,
+        "modified_at": stat.st_mtime,
+    }
 
 
 def _require_token(request: Request) -> None:
@@ -585,6 +642,66 @@ async def get_status():
         "gateway_updated_at": gateway_updated_at,
         "active_sessions": active_sessions,
     }
+
+
+@app.post("/api/files/upload")
+async def upload_dashboard_file(request: Request):
+    """Upload a user-selected file into Hermes home for analysis by the agent."""
+    root = _dashboard_files_root("uploads")
+    raw_filename = urllib.parse.unquote(request.headers.get("x-hermes-filename") or "upload.bin")
+    target = _unique_child_path(root, raw_filename)
+    written = 0
+    with target.open("wb") as out:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            written += len(chunk)
+            if written > _MAX_UPLOAD_BYTES:
+                out.close()
+                target.unlink(missing_ok=True)
+                raise HTTPException(status_code=413, detail="File too large")
+            out.write(chunk)
+
+    return {
+        "ok": True,
+        "area": "uploads",
+        "name": target.name,
+        "path": str(target),
+        "size": written,
+        "prompt": (
+            f"I uploaded a file for analysis: {target}. "
+            "Please inspect it and write any downloadable final artifact under /opt/data/results/."
+        ),
+    }
+
+
+@app.get("/api/files/results")
+async def list_dashboard_results():
+    return await list_dashboard_files("results")
+
+
+@app.get("/api/files/list")
+async def list_dashboard_files(area: str = "results"):
+    root = _dashboard_files_root("results")
+    if area != "results":
+        root = _dashboard_files_root(area)
+    files = [
+        _file_info(path, root)
+        for path in root.rglob("*")
+        if path.is_file()
+    ]
+    files.sort(key=lambda item: item["modified_at"], reverse=True)
+    return {"area": area, "files": files[:200]}
+
+
+@app.get("/api/files/download")
+async def download_dashboard_file(area: str = "results", name: str = ""):
+    target = _resolve_area_child(area, name)
+    return FileResponse(
+        target,
+        filename=target.name,
+        media_type="application/octet-stream",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2304,6 +2421,22 @@ _event_channels: dict[str, set] = {}
 _event_lock = asyncio.Lock()
 
 
+def _websocket_client_allowed(ws: WebSocket) -> bool:
+    """Return true when a dashboard WebSocket peer is allowed.
+
+    Local dashboard binds only accept loopback peers. When the operator has
+    explicitly chosen a public bind with ``--insecure`` (0.0.0.0/::), Hermes is
+    expected to sit behind a trusted reverse proxy such as NemoClaw auth-ui, so
+    the peer address is the proxy rather than localhost.
+    """
+    bound_host = getattr(app.state, "bound_host", None)
+    if bound_host in ("0.0.0.0", "::"):
+        return True
+
+    client_host = ws.client.host if ws.client else ""
+    return not client_host or client_host in _LOOPBACK_HOSTS
+
+
 def _resolve_chat_argv(
     resume: Optional[str] = None,
     sidecar_url: Optional[str] = None,
@@ -2386,8 +2519,7 @@ async def pty_ws(ws: WebSocket) -> None:
         await ws.close(code=4401)
         return
 
-    client_host = ws.client.host if ws.client else ""
-    if client_host and client_host not in _LOOPBACK_HOSTS:
+    if not _websocket_client_allowed(ws):
         await ws.close(code=4403)
         return
 
@@ -2494,8 +2626,7 @@ async def gateway_ws(ws: WebSocket) -> None:
         await ws.close(code=4401)
         return
 
-    client_host = ws.client.host if ws.client else ""
-    if client_host and client_host not in _LOOPBACK_HOSTS:
+    if not _websocket_client_allowed(ws):
         await ws.close(code=4403)
         return
 
@@ -2527,8 +2658,7 @@ async def pub_ws(ws: WebSocket) -> None:
         await ws.close(code=4401)
         return
 
-    client_host = ws.client.host if ws.client else ""
-    if client_host and client_host not in _LOOPBACK_HOSTS:
+    if not _websocket_client_allowed(ws):
         await ws.close(code=4403)
         return
 
@@ -2557,8 +2687,7 @@ async def events_ws(ws: WebSocket) -> None:
         await ws.close(code=4401)
         return
 
-    client_host = ws.client.host if ws.client else ""
-    if client_host and client_host not in _LOOPBACK_HOSTS:
+    if not _websocket_client_allowed(ws):
         await ws.close(code=4403)
         return
 
@@ -2609,13 +2738,17 @@ def mount_spa(application: FastAPI):
 
     _index_path = WEB_DIST / "index.html"
 
-    def _serve_index():
+    def _serve_index(request: Request):
         """Return index.html with the session token injected."""
         html = _index_path.read_text()
         chat_js = "true" if _DASHBOARD_EMBEDDED_CHAT_ENABLED else "false"
+        forwarded_prefix = request.headers.get("x-forwarded-prefix", "").rstrip("/")
+        if forwarded_prefix and not forwarded_prefix.startswith("/"):
+            forwarded_prefix = f"/{forwarded_prefix}"
         token_script = (
             f'<script>window.__HERMES_SESSION_TOKEN__="{_SESSION_TOKEN}";'
-            f"window.__HERMES_DASHBOARD_EMBEDDED_CHAT__={chat_js};</script>"
+            f"window.__HERMES_DASHBOARD_EMBEDDED_CHAT__={chat_js};"
+            f"window.__HERMES_BASE_PATH__={json.dumps(forwarded_prefix)};</script>"
         )
         html = html.replace("</head>", f"{token_script}</head>", 1)
         return HTMLResponse(
@@ -2626,7 +2759,7 @@ def mount_spa(application: FastAPI):
     application.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
 
     @application.get("/{full_path:path}")
-    async def serve_spa(full_path: str):
+    async def serve_spa(full_path: str, request: Request):
         file_path = WEB_DIST / full_path
         # Prevent path traversal via url-encoded sequences (%2e%2e/)
         if (
@@ -2636,7 +2769,7 @@ def mount_spa(application: FastAPI):
             and file_path.is_file()
         ):
             return FileResponse(file_path)
-        return _serve_index()
+        return _serve_index(request)
 
 
 # ---------------------------------------------------------------------------
