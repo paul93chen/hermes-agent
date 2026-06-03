@@ -36,6 +36,18 @@ function setSessionHeader(headers: Headers, token: string): void {
   }
 }
 
+export function encodeDashboardFilenameHeader(filename: string): string {
+  // Browser Header values are ByteStrings, so raw Unicode filenames such as
+  // "螢幕擷取畫面.png" cannot be placed in X-Hermes-Filename.  Encode the
+  // UTF-8 bytes as ASCII base64 before constructing/sending headers.
+  const bytes = new TextEncoder().encode(filename);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
 export async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
   // Inject the session token into all /api/ requests.
   const headers = new Headers(init?.headers);
@@ -204,6 +216,45 @@ export const api = {
       body: JSON.stringify({ name, enabled }),
     }),
   getToolsets: () => fetchJSON<ToolsetInfo[]>("/api/tools/toolsets"),
+
+  // Dashboard file transfer
+  uploadFile: async (file: File) => {
+    const headers = new Headers();
+    headers.set("X-Hermes-Filename-B64", encodeDashboardFilenameHeader(file.name));
+    const token = window.__HERMES_SESSION_TOKEN__;
+    if (token) setSessionHeader(headers, token);
+    const res = await fetch(`${BASE}/api/files/upload`, {
+      method: "POST",
+      headers,
+      body: file,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => res.statusText);
+      throw new Error(`${res.status}: ${text}`);
+    }
+    return res.json() as Promise<DashboardFileUploadResponse>;
+  },
+  getResultFiles: () => fetchJSON<DashboardFilesResponse>("/api/files/results"),
+  listFiles: (area: DashboardFileArea) =>
+    fetchJSON<DashboardFilesResponse>(`/api/files/list?area=${encodeURIComponent(area)}`),
+  downloadResultFile: (name: string) => api.downloadFile("results", name),
+  fileDownloadUrl: async (area: DashboardFileArea, name: string) => {
+    const token = await getSessionToken();
+    const qs = new URLSearchParams({ area, name, token });
+    return `${BASE}/api/files/download?${qs.toString()}`;
+  },
+  downloadFile: async (area: DashboardFileArea, name: string) => {
+    const token = await getSessionToken();
+    const qs = new URLSearchParams({ area, name });
+    const res = await fetch(`${BASE}/api/files/download?${qs.toString()}`, {
+      headers: { [SESSION_HEADER]: token },
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => res.statusText);
+      throw new Error(`${res.status}: ${text}`);
+    }
+    return res.blob();
+  },
 
   // Session search (FTS5)
   searchSessions: (q: string) =>
@@ -811,4 +862,23 @@ export interface AgentPluginUpdateResponse {
 export interface PluginProvidersPutRequest {
   memory_provider?: string;
   context_engine?: string;
+}
+
+export type DashboardFileArea = "uploads" | "results";
+
+export interface DashboardFileInfo {
+  name: string;
+  path: string;
+  size: number;
+  modified_at: number;
+}
+
+export interface DashboardFilesResponse {
+  area: DashboardFileArea;
+  files: DashboardFileInfo[];
+}
+
+export interface DashboardFileUploadResponse {
+  ok: boolean;
+  file: DashboardFileInfo;
 }

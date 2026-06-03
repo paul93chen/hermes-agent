@@ -10,12 +10,15 @@ Usage:
 """
 
 import asyncio
+import base64
+import binascii
 import hmac
 import importlib.util
 import json
 import logging
 import os
 import secrets
+import re
 import subprocess
 import sys
 import threading
@@ -78,6 +81,99 @@ _SESSION_HEADER_NAME = "X-Hermes-Session-Token"
 # or HERMES_DASHBOARD_TUI=1.  Set from :func:`start_server`.
 _DASHBOARD_EMBEDDED_CHAT_ENABLED = False
 
+
+_DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+_DASHBOARD_FILE_AREAS: frozenset[str] = frozenset({"uploads", "results"})
+_SAFE_FILENAME_RE = re.compile(r"[^\w._-]+", re.UNICODE)
+
+
+def _max_upload_bytes() -> int:
+    """Return the active dashboard upload limit in bytes."""
+    raw = os.environ.get("HERMES_DASHBOARD_MAX_UPLOAD_BYTES")
+    if not raw:
+        return _DEFAULT_MAX_UPLOAD_BYTES
+    try:
+        return int(raw)
+    except ValueError:
+        return _DEFAULT_MAX_UPLOAD_BYTES
+
+
+def _dashboard_files_root(area: str) -> Path:
+    """Return and create the dashboard file root for an allowed area."""
+    if area not in _DASHBOARD_FILE_AREAS:
+        raise HTTPException(status_code=400, detail="Invalid file area")
+    root = get_hermes_home() / area
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _safe_dashboard_filename(filename: str | None) -> str:
+    """Sanitize a browser-supplied filename for storage under HERMES_HOME."""
+    raw = Path(filename or "upload.bin").name.strip().strip(".")
+    safe = _SAFE_FILENAME_RE.sub("-", raw).strip(".-_")
+    # Clean separator runs that land immediately before an extension, e.g.
+    # "bad name!!.txt" -> "bad-name.txt" instead of "bad-name-.txt".
+    safe = re.sub(r"[-_]+(?=\.)", "", safe)
+    if not safe:
+        safe = "upload.bin"
+    if len(safe) > 180:
+        suffix = "".join(Path(safe).suffixes)
+        stem = safe[: max(1, 180 - len(suffix))].rstrip(".-_")
+        safe = f"{stem}{suffix}" if suffix else stem[:180]
+    return safe or "upload.bin"
+
+
+def _dashboard_upload_filename(request: Request) -> str:
+    """Return the uploaded filename from UTF-8 base64 or the legacy header."""
+    encoded = request.headers.get("X-Hermes-Filename-B64")
+    if encoded:
+        try:
+            return base64.b64decode(encoded, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid encoded filename")
+    return request.headers.get("X-Hermes-Filename") or "upload.bin"
+
+
+def _unique_child_path(root: Path, filename: str) -> Path:
+    candidate = root / filename
+    if not candidate.exists():
+        return candidate
+    path = Path(filename)
+    suffix = "".join(path.suffixes)
+    stem = filename[: -len(suffix)] if suffix else filename
+    stem = stem.rstrip(".-_") or "file"
+    for i in range(1, 1000):
+        name = f"{stem}-{i}{suffix}"
+        candidate = root / name
+        if not candidate.exists():
+            return candidate
+    raise HTTPException(status_code=409, detail="Could not allocate unique filename")
+
+
+def _resolve_area_child(area: str, name: str) -> Path:
+    root = _dashboard_files_root(area).resolve()
+    if not name or Path(name).is_absolute() or any(part == ".." for part in Path(name).parts):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    path = (root / Path(name).name).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return path
+
+
+def _file_info(path: Path, area: str) -> Dict[str, Any]:
+    stat = path.stat()
+    return {
+        "name": path.name,
+        # Return the actual filesystem path visible to the embedded Hermes
+        # terminal. In RKE2/NemoClaw HERMES_HOME=/opt/data, while a local
+        # source dashboard may use ~/.hermes or a profile-specific home.
+        "path": str(path),
+        "size": stat.st_size,
+        "modified_at": stat.st_mtime,
+    }
+
 # Simple rate limiter for the reveal endpoint
 _reveal_timestamps: List[float] = []
 _REVEAL_MAX_PER_WINDOW = 5
@@ -128,6 +224,18 @@ def _has_valid_session_token(request: Request) -> bool:
     auth = request.headers.get("authorization", "")
     expected = f"Bearer {_SESSION_TOKEN}"
     return hmac.compare_digest(auth.encode(), expected.encode())
+
+
+def _has_valid_download_token(request: Request) -> bool:
+    """Allow direct browser downloads without exposing tokens to all APIs.
+
+    A normal <a href=...> download cannot attach custom headers, so the SPA may
+    put the ephemeral session token in the query string for /api/files/download
+    only.  Keep this narrower than _has_valid_session_token so other sensitive
+    APIs never accept query-string auth.
+    """
+    token = request.query_params.get("token", "")
+    return bool(token) and hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode())
 
 
 def _require_token(request: Request) -> None:
@@ -227,6 +335,8 @@ async def auth_middleware(request: Request, call_next):
     path = request.url.path
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS and not path.startswith("/api/plugins/"):
         if not _has_valid_session_token(request):
+            if path == "/api/files/download" and _has_valid_download_token(request):
+                return await call_next(request)
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Unauthorized"},
@@ -624,6 +734,67 @@ async def get_status():
         "gateway_updated_at": gateway_updated_at,
         "active_sessions": active_sessions,
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Dashboard file upload/download helpers.
+# ---------------------------------------------------------------------------
+
+@app.post("/api/files/upload")
+async def upload_dashboard_file(request: Request):
+    """Stream a browser upload into ~/.hermes/uploads with size and path guards."""
+    root = _dashboard_files_root("uploads")
+    filename = _safe_dashboard_filename(_dashboard_upload_filename(request))
+    destination = _unique_child_path(root, filename)
+    tmp = destination.with_name(f".{destination.name}.tmp-{secrets.token_hex(6)}")
+    written = 0
+    try:
+        with tmp.open("wb") as fh:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                written += len(chunk)
+                if written > _max_upload_bytes():
+                    raise HTTPException(status_code=413, detail="Upload too large")
+                fh.write(chunk)
+        tmp.replace(destination)
+    except HTTPException:
+        tmp.unlink(missing_ok=True)
+        raise
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        _log.exception("Dashboard upload failed")
+        raise HTTPException(status_code=500, detail=f"Upload failed: {exc}")
+    return {"ok": True, "file": _file_info(destination, "uploads")}
+
+
+@app.get("/api/files/results")
+async def get_result_files():
+    return await list_dashboard_files("results")
+
+
+@app.get("/api/files/list")
+async def list_dashboard_files(area: str = "results"):
+    root = _dashboard_files_root(area)
+    try:
+        files = [p for p in root.iterdir() if p.is_file()]
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not list files: {exc}")
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return {"area": area, "files": [_file_info(p, area) for p in files[:200]]}
+
+
+@app.get("/api/files/download")
+async def download_dashboard_file(area: str = "results", name: str = ""):
+    path = _resolve_area_child(area, name)
+    if not path.exists() or not path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=path.name,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -25,7 +25,7 @@ import "@xterm/xterm/css/xterm.css";
 import { Button } from "@nous-research/ui/ui/components/button";
 import { Typography } from "@/components/NouiTypography";
 import { cn } from "@/lib/utils";
-import { Copy, PanelRight, X } from "lucide-react";
+import { Copy, Download, FileText, PanelRight, Upload, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSearchParams } from "react-router-dom";
@@ -33,7 +33,7 @@ import { useSearchParams } from "react-router-dom";
 import { ChatSidebar } from "@/components/ChatSidebar";
 import { usePageHeader } from "@/contexts/usePageHeader";
 import { useI18n } from "@/i18n";
-import { api } from "@/lib/api";
+import { api, type DashboardFileArea, type DashboardFileInfo } from "@/lib/api";
 import { PluginSlot } from "@/plugins";
 
 function buildWsUrl(
@@ -103,6 +103,31 @@ function terminalLineHeightForWidth(layoutWidthPx: number): number {
   return layoutWidthPx < 1024 ? 1.02 : 1.15;
 }
 
+
+function dashboardPromptForUpload(file: DashboardFileInfo): string {
+  const resultPath = file.path.replace(/\/uploads\/[^/]*$/, `/results/${file.name}.md`);
+  return `請分析這個已上傳檔案：${file.path}\n檔名：${file.name}\n完成後請把可下載結果寫到 ${resultPath}`;
+}
+
+function previewMimeForName(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".md") || lower.endsWith(".txt") || lower.endsWith(".log")) return "text/plain;charset=utf-8";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".csv")) return "text/csv";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".gif")) return "image/gif";
+  return "application/octet-stream";
+}
+
+function humanFileSize(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / 1024 / 1024).toFixed(1)} MB`;
+}
+
 export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -132,6 +157,13 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   // tabs because the dep wouldn't change on tab switch.
   const [mobilePanelOpenRaw, setMobilePanelOpenRaw] = useState(false);
   const mobilePanelOpen = isActive && mobilePanelOpenRaw;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [filePanelOpen, setFilePanelOpen] = useState(false);
+  const [uploadsFiles, setUploadsFiles] = useState<DashboardFileInfo[]>([]);
+  const [resultFiles, setResultFiles] = useState<DashboardFileInfo[]>([]);
+  const [selectedResultName, setSelectedResultName] = useState<string | null>(null);
+  const [filePanelLoaded, setFilePanelLoaded] = useState(false);
+  const [fileBusy, setFileBusy] = useState(false);
   const { setEnd } = usePageHeader();
   const { t } = useI18n();
   const closeMobilePanel = useCallback(() => setMobilePanelOpenRaw(false), []);
@@ -263,6 +295,93 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     copyResetRef.current = setTimeout(() => setCopyState("idle"), 1500);
     termRef.current?.focus();
   };
+
+
+  const pasteIntoTerminal = useCallback((text: string) => {
+    const term = termRef.current;
+    if (term) {
+      term.paste(text);
+      term.focus();
+      return;
+    }
+    const ws = wsRef.current;
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(text);
+    }
+  }, []);
+
+  const handleUploadClick = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+
+  const refreshFileLists = useCallback(async () => {
+    const [uploads, results] = await Promise.all([
+      api.listFiles("uploads"),
+      api.listFiles("results"),
+    ]);
+    setUploadsFiles(uploads.files);
+    setResultFiles(results.files);
+    setSelectedResultName((current) =>
+      current && results.files.some((f) => f.name === current)
+        ? current
+        : (results.files[0]?.name ?? null),
+    );
+    setFilePanelLoaded(true);
+  }, []);
+
+  const openFilePanel = useCallback(() => {
+    setFilePanelOpen((open) => {
+      const next = !open;
+      if (next && !filePanelLoaded) {
+        refreshFileLists().catch((err) => setBanner(`File list failed: ${err.message}`));
+      }
+      return next;
+    });
+  }, [filePanelLoaded, refreshFileLists]);
+
+  const downloadDashboardFile = useCallback(async (area: DashboardFileArea, name: string) => {
+    const url = await api.fileDownloadUrl(area, name);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }, []);
+
+  const previewDashboardFile = useCallback(async (area: DashboardFileArea, name: string) => {
+    const blob = await api.downloadFile(area, name);
+    const typed = new Blob([blob], { type: previewMimeForName(name) });
+    const url = URL.createObjectURL(typed);
+    window.open(url, "_blank", "noopener,noreferrer");
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }, []);
+
+  const handleUploadChange = useCallback(async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setFileBusy(true);
+    try {
+      const uploaded = await api.uploadFile(file);
+      await refreshFileLists();
+      pasteIntoTerminal(dashboardPromptForUpload(uploaded.file));
+    } catch (err) {
+      setBanner(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setFileBusy(false);
+    }
+  }, [pasteIntoTerminal, refreshFileLists]);
+
+  const handleDownloadLatestResult = useCallback(async () => {
+    const name = selectedResultName ?? resultFiles[0]?.name;
+    if (!name) {
+      pasteIntoTerminal("請把可下載結果寫到 /opt/data/results/<name>.md");
+      return;
+    }
+    await downloadDashboardFile("results", name);
+  }, [downloadDashboardFile, pasteIntoTerminal, resultFiles, selectedResultName]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -797,7 +916,24 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 normal-case">
+      <input
+        ref={fileInputRef}
+        type="file"
+        className="hidden"
+        onChange={handleUploadChange}
+      />
       <PluginSlot name="chat:top" />
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <Button ghost onClick={handleUploadClick} disabled={fileBusy} className="rounded border border-current/20 px-2 py-1 normal-case">
+          <Upload className="mr-1 h-3 w-3" /> {fileBusy ? "uploading" : "upload file"}
+        </Button>
+        <Button ghost onClick={handleDownloadLatestResult} className="rounded border border-current/20 px-2 py-1 normal-case">
+          <Download className="mr-1 h-3 w-3" /> download latest result
+        </Button>
+        <Button ghost onClick={openFilePanel} className="rounded border border-current/20 px-2 py-1 normal-case">
+          <FileText className="mr-1 h-3 w-3" /> files
+        </Button>
+      </div>
       {mobileModelToolsPortal}
 
       {banner && (
@@ -860,6 +996,44 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
           </div>
         )}
       </div>
+
+      {filePanelOpen && (
+        <div className="rounded-lg border border-current/20 bg-black/20 p-3 text-xs text-midground">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="font-semibold tracking-wide">Dashboard files</div>
+            <Button ghost onClick={() => refreshFileLists().catch((err) => setBanner(`File refresh failed: ${err.message}`))} className="rounded border border-current/20 px-2 py-1 normal-case">
+              refresh
+            </Button>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            {([
+              ["uploads", uploadsFiles, "Uploaded files"],
+              ["results", resultFiles, "Downloadable results"],
+            ] as const).map(([area, files, title]) => (
+              <div key={area} className="min-w-0 rounded border border-current/10 p-2">
+                <div className="mb-2 font-semibold">{title}</div>
+                <div className="max-h-40 space-y-1 overflow-auto">
+                  {files.length === 0 && <div className="opacity-70">No files</div>}
+                  {files.map((file) => (
+                    <div key={`${area}-${file.name}`} className="flex min-w-0 items-center justify-between gap-2 rounded bg-white/5 px-2 py-1">
+                      <button
+                        type="button"
+                        onClick={() => area === "results" && setSelectedResultName(file.name)}
+                        className={cn("min-w-0 flex-1 truncate text-left normal-case", selectedResultName === file.name && area === "results" ? "font-semibold" : "")}
+                        title={`${file.path} (${humanFileSize(file.size)})`}
+                      >
+                        {file.name}
+                      </button>
+                      <button type="button" className="shrink-0 underline" onClick={() => previewDashboardFile(area, file.name)}>preview</button>
+                      <button type="button" className="shrink-0 underline" onClick={() => downloadDashboardFile(area, file.name)}>download</button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <PluginSlot name="chat:bottom" />
     </div>
   );
